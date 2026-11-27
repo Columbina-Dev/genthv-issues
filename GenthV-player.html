@@ -1,0 +1,861 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GenthV Player</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #10141b; color: #e7eef2; }
+  body { max-width: 43rem; margin: 7vh auto; padding: 0 1.25rem; }
+  h1 { color: #64dbcb; font-size: 2rem; }
+  audio, textarea { display: block; width: 100%; }
+  textarea { box-sizing: border-box; min-height: 7rem; margin: .75rem 0 1rem; padding: .85rem;
+    background: #1b222c; color: inherit; border: 1px solid #34465a; border-radius: .4rem; }
+  button, a[download] { color: #102e30; background: #64dbcb; border: 0; border-radius: .3rem;
+    padding: .55rem .9rem; font: inherit; cursor: pointer; text-decoration: none; }
+  button:disabled { opacity: .45; cursor: default; }
+  button:focus-visible, a:focus-visible { outline: 2px solid #ebf2f6; outline-offset: 3px; }
+  #scan { padding: 1.3rem; background: #1b222c; border: 1px dashed #60727a; border-radius: .5rem; }
+  #preview { display: block; width: 100%; max-height: 18rem; object-fit: contain; margin-top: 1rem; background: #10141b; }
+  #status { min-height: 1.4rem; color: #afbfcc; }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: .7rem; }
+  audio { margin: 1rem 0; }
+  details { margin-top: 1.6rem; }
+  [hidden] { display: none !important; }
+</style>
+<main>
+  <h1>GenthV Player</h1>
+  <section id="scan" aria-label="Scan audio">
+    <div class="actions">
+      <button id="screen" type="button">Scan game window</button>
+      <button id="camera" type="button">Scan with camera</button>
+      <button id="stop" type="button" hidden>Stop scan</button>
+      <button id="reset" type="button" hidden>Clear captures</button>
+    </div>
+    <video id="preview" muted playsinline hidden></video>
+  </section>
+  <p id="status" role="status"></p>
+  <audio id="audio" controls preload="metadata"></audio>
+  <div id="download" class="actions" hidden>
+    <a id="save" download="GenthV.wav">Save WAV</a>
+  </div>
+  <details>
+    <summary>Test Play log</summary>
+    <label for="uri">WAV link or Test Play log</label>
+    <textarea id="uri" spellcheck="false" autocomplete="off"></textarea>
+    <button id="open" type="button">Load audio</button>
+  </details>
+</main>
+<script type="text/plain" id="frame-reader">
+const codeColumns = 128, codeRows = 64, rowBytes = 54, bytesPerPage = rowBytes * (codeRows - 2);
+
+function checksum(bytes) {
+    let a=1,b=0;
+    for (const byte of bytes) { a=(a+byte)%65521; b=(b+a)%65521; }
+    return b*65536+a;
+}
+
+function borderCandidates({data, width, height}) {
+    const step = Math.max(1, Math.floor(Math.min(width, height) / 540));
+    const w = Math.ceil(width / step), h = Math.ceil(height / step);
+    const mask = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+            const i = (y * step * width + x * step) * 4;
+            const red = data[i], green = data[i + 1], blue = data[i + 2];
+            if (red > 115 && blue > 115 && Math.min(red, blue) > green * 1.43 + 38 && Math.abs(red - blue) < 108) {
+                mask[y * w + x] = 1;
+            }
+        }
+    }
+    const pending = new Uint32Array(mask.length);
+    const shapes = [];
+    const include = index => { mask[index] = 0; pending[end++] = index; };
+    let end;
+    for (let seed = 0; seed < mask.length; seed++) {
+        if (!mask[seed]) continue;
+        end = 0;
+        include(seed);
+        let tl, tr, br, bl;
+        let topLeft = Infinity, topRight = -Infinity, bottomRight = -Infinity, bottomLeft = Infinity;
+        for (let index = 0; index < end; index++) {
+            const at = pending[index];
+            const x = at % w, y = Math.floor(at / w);
+            const sum = x + y, diff = x - y;
+            if (sum < topLeft) { topLeft = sum; tl = at; }
+            if (diff > topRight) { topRight = diff; tr = at; }
+            if (sum > bottomRight) { bottomRight = sum; br = at; }
+            if (diff < bottomLeft) { bottomLeft = diff; bl = at; }
+            if (x > 0 && mask[at - 1]) include(at - 1);
+            if (x < w - 1 && mask[at + 1]) include(at + 1);
+            if (y > 0 && mask[at - w]) include(at - w);
+            if (y < h - 1 && mask[at + w]) include(at + w);
+        }
+        if (end < 100 || new Set([tl, tr, br, bl]).size < 4) continue;
+        const corners = [tl, tr, br, bl].map(at => [at % w * step, Math.floor(at / w) * step]);
+        const area = Math.abs(corners.reduce((sum, [x, y], i) => {
+            const [nx, ny] = corners[(i + 1) % 4];
+            return sum + x * ny - y * nx;
+        }, 0)) / 2;
+        if (area >= 7000) shapes.push({corners, area});
+    }
+    return shapes.sort((left, right) => right.area - left.area).slice(0, 6);
+}
+
+function projection([tl, tr, br, bl], columns, rows) {
+    const dx1 = tr[0] - br[0], dy1 = tr[1] - br[1];
+    const dx2 = bl[0] - br[0], dy2 = bl[1] - br[1];
+    const sx = tl[0] - tr[0] + br[0] - bl[0], sy = tl[1] - tr[1] + br[1] - bl[1];
+    const determinant = dx1 * dy2 - dx2 * dy1;
+    if (Math.abs(determinant) < 1) return null;
+    const g = (sx * dy2 - dx2 * sy) / determinant;
+    const h = (dx1 * sy - sx * dy1) / determinant;
+    const a = tr[0] - tl[0] + g * tr[0], b = bl[0] - tl[0] + h * bl[0];
+    const d = tr[1] - tl[1] + g * tr[1], e = bl[1] - tl[1] + h * bl[1];
+    return (col, row) => {
+        const x = col / (columns + 2), y = row / (rows + 2);
+        const depth = g * x + h * y + 1;
+        return [(a * x + b * y + tl[0]) / depth, (d * x + e * y + tl[1]) / depth];
+    };
+}
+
+function swatches({data, width, height}, corners, columns, rows) {
+    const transform = projection(corners, columns, rows);
+    if (!transform) return null;
+    let markers=0;
+    for (const [col,row] of [[.5,.5],[columns+1.5,.5],[.5,rows+1.5],[columns+1.5,rows+1.5]]) {
+        const [x,y]=transform(col,row);
+        const i=4*(Math.floor(y)*width+Math.floor(x));
+        if (data[i]>110 && data[i+2]>110 && Math.min(data[i],data[i+2])>data[i+1]*1.4+30) markers++;
+    }
+    if (markers<3) return null;
+    function cell(col, row) {
+        const color = [0, 0, 0];
+        for (const [dx, dy] of [[0.5, 0.5], [0.4, 0.48], [0.61, 0.52]]) {
+            const [x, y] = transform(col + dx, row + dy);
+            if (x < 0 || y < 0 || x >= width || y >= height) return color;
+            const i = (Math.floor(y) * width + Math.floor(x)) * 4;
+            for (let channel = 0; channel < 3; channel++) color[channel] += data[i + channel] / 3;
+        }
+        return color;
+    }
+    const palette = Array.from({length: 16}, (_, i) => {
+        const samples = [];
+        for (let col=i; col<columns; col+=16) samples.push(cell(col+1, 1));
+        return [0, 1, 2].map(channel => {
+            const values = samples.map(rgb => rgb[channel]).sort((a,b) => a-b);
+            return values[Math.floor(values.length/2)];
+        });
+    });
+    function nibble(index) {
+        const color = cell(index % columns + 1, Math.floor(index / columns) + 2);
+        let best = -1, error = Infinity;
+        for (let i = 0; i < palette.length; i++) {
+            const swatch = palette[i];
+            const distance = (color[0] - swatch[0]) ** 2 + (color[1] - swatch[1]) ** 2 + (color[2] - swatch[2]) ** 2;
+            if (distance < error) { error = distance; best = i; }
+        }
+        return best;
+    }
+    return i => nibble(2*i)*16 + nibble(2*i+1);
+}
+
+function legacyPacket(image, corners) {
+    const read = swatches(image, corners, 72, 42);
+    if (!read || read(0)!==71 || read(1)!==65) return null;
+    const raw = new Uint8Array(1476);
+    for (let i = 0; i < 16; i++) raw[i] = read(i);
+    if (raw[0] !== 71 || raw[1] !== 65) return null;
+    const header = new DataView(raw.buffer);
+    const hash = header.getUint32(2, true), page = header.getUint16(6, true);
+    const total = header.getUint16(8, true), size = header.getUint16(10, true);
+    if (!total || !page || page > total || !size || size > 1460 ||
+        (page < total && size !== 1460)) return null;
+    for (let i = 16; i < 16 + size; i++) raw[i] = read(i);
+    const payload = raw.slice(16, 16 + size);
+    if (checksum(payload) !== header.getUint32(12, true)) return null;
+    return {hash, page, total, payload};
+}
+
+const gfExp = new Uint8Array(510), gfLog = new Uint8Array(256);
+for (let i=0, x=1; i<255; i++) {
+    gfExp[i] = gfExp[i+255] = x;
+    gfLog[x] = i;
+    x <<= 1;
+    if (x >= 256) x ^= 0x11d;
+}
+const gfMul = (a,b) => a && b ? gfExp[gfLog[a]+gfLog[b]] : 0;
+const gfDiv = (a,b) => a ? gfExp[gfLog[a]+255-gfLog[b]] : 0;
+
+function syndromes(block) {
+    return Array.from({length:8}, (_, i) => {
+        let v=0;
+        for (const b of block) v=gfMul(v,gfExp[i]) ^ b;
+        return v;
+    });
+}
+
+// The shortened Reed-Solomon code has roots alpha^0 through alpha^7.
+function correct(block) {
+    const s=syndromes(block);
+    if (s.every(v => !v)) return true;
+    let locator=[1], previous=[1], degree=0, distance=1, last=1;
+    for (let i=0; i<s.length; i++) {
+        let error=s[i];
+        for (let j=1; j<=degree; j++) error ^= gfMul(locator[j] || 0,s[i-j]);
+        if (!error) { distance++; continue; }
+        const saved=locator.slice(), scale=gfDiv(error,last);
+        for (let j=0; j<previous.length; j++) locator[j+distance]=(locator[j+distance] || 0)^gfMul(scale,previous[j]);
+        if (2*degree<=i) {
+            degree=i+1-degree; previous=saved; last=error; distance=1;
+        } else distance++;
+    }
+    if (degree<1 || degree>4) return false;
+    const powers=[], positions=[];
+    for (let i=0; i<block.length; i++) {
+        const power=block.length-1-i, inv=gfExp[(255-power)%255];
+        let v=0;
+        for (let j=degree; j>=0; j--) v=gfMul(v,inv)^(locator[j] || 0);
+        if (!v) { positions.push(i); powers.push(power); }
+    }
+    if (positions.length!==degree) return false;
+    const system=Array.from({length:degree},(_,r) => [...powers.map(p => gfExp[(p*r)%255]),s[r]]);
+    for (let j=0; j<degree; j++) {
+        const pivot=system.findIndex((row,i) => i>=j && row[j]);
+        if (pivot===-1) return false;
+        [system[j],system[pivot]]=[system[pivot],system[j]];
+        const divisor=system[j][j];
+        for (let k=j; k<=degree; k++) system[j][k]=gfDiv(system[j][k],divisor);
+        for (let i=0; i<degree; i++) {
+            if (i===j || !system[i][j]) continue;
+            const factor=system[i][j];
+            for (let k=j; k<=degree; k++) system[i][k]^=gfMul(factor,system[j][k]);
+        }
+    }
+    for (let j=0; j<degree; j++) block[positions[j]]^=system[j][degree];
+    return syndromes(block).every(v => !v);
+}
+
+function scanPacket(image, corners) {
+    const read=swatches(image,corners,codeColumns,codeRows);
+    if (!read) return null;
+    function header(offset) {
+        const bytes=Uint8Array.from({length:24},(_,i) => read(offset+i));
+        if (!correct(bytes) || bytes[0]!==71 || bytes[1]!==66) return null;
+        const h=new DataView(bytes.buffer);
+        const page=h.getUint16(6,true), total=h.getUint16(8,true), size=h.getUint16(10,true);
+        if (!page || page>total || size<1 || size>bytesPerPage || (page<total && size!==bytesPerPage)) return null;
+        return {hash:h.getUint32(2,true), page,total,size, pageHash:h.getUint32(12,true)};
+    }
+    const packet=header(0) || header(24);
+    if (!packet) return null;
+    packet.rows=new Map();
+    const n=Math.ceil(packet.size/rowBytes);
+    for (let row=0; row<n; row++) {
+        const block=Uint8Array.from({length:64},(_,i) => read(64*(row+1)+i));
+        if (!correct(block)) continue;
+        let a=packet.page%255, b=(Math.floor(packet.page/255)+row)%255;
+        for (let i=0; i<rowBytes; i++) { a=(a+block[i])%255; b=(b+a)%255; }
+        if (a===block[rowBytes] && b===block[rowBytes+1]) packet.rows.set(row,block.slice(0,Math.min(rowBytes,packet.size-row*rowBytes)));
+    }
+    return packet;
+}
+
+function collectRows(partial, packet) {
+    if (packet.payload) return packet.payload;
+    let entry=partial.get(packet.page);
+    if (!entry || entry.hash!==packet.pageHash || entry.size!==packet.size) {
+        entry={hash:packet.pageHash,size:packet.size,rows:new Map()};
+        partial.set(packet.page,entry);
+    }
+    for (const [index,row] of packet.rows) entry.rows.set(index,row);
+    if (entry.rows.size!==Math.ceil(packet.size/rowBytes)) return null;
+    const bytes=new Uint8Array(packet.size);
+    for (const [index,row] of entry.rows) bytes.set(row,index*rowBytes);
+    partial.delete(packet.page);
+    return checksum(bytes)===entry.hash ? bytes : null;
+}
+
+let lastBoard;
+function readBlock(image) {
+    if (lastBoard && lastBoard.width===image.width && lastBoard.height===image.height) {
+        const p=lastBoard.reader(image,lastBoard.corners);
+        if (p) return p;
+    }
+    const candidates=borderCandidates(image);
+    for (const {corners} of candidates) {
+        for (let rotation=0; rotation<4; rotation++) {
+            const ordered=corners.slice(rotation).concat(corners.slice(0,rotation));
+            for (const reader of [scanPacket,legacyPacket]) {
+                const packet=reader(image,ordered);
+                if (packet) {
+                    lastBoard={width:image.width,height:image.height,corners:ordered,reader};
+                    return packet;
+                }
+            }
+        }
+    }
+    throw new Error("Looking for a complete frame…");
+}
+
+
+self.onmessage = async ({data}) => {
+    let reader;
+    try {
+        const stream=data.frames || new MediaStreamTrackProcessor({track:data.track,maxBufferSize:1}).readable;
+        reader=stream.getReader();
+        const canvas=new OffscreenCanvas(1,1);
+        const context=canvas.getContext("2d",{willReadFrequently:true});
+        if (!context) throw new Error("No frame canvas");
+        self.postMessage({ready:true});
+        for (;;) {
+            const {done,value:frame}=await reader.read();
+            if (done) { self.postMessage({fallback:true}); break; }
+            try {
+                const scale=Math.min(1,2048/Math.max(frame.displayWidth,frame.displayHeight));
+                const width=Math.max(1,Math.round(frame.displayWidth*scale));
+                const height=Math.max(1,Math.round(frame.displayHeight*scale));
+                if (canvas.width!==width || canvas.height!==height) { canvas.width=width; canvas.height=height; }
+                context.drawImage(frame,0,0,width,height);
+                const pixels=context.getImageData(0,0,width,height);
+                let packet;
+                try { packet=readBlock(pixels); } catch { continue; }
+                self.postMessage({packet});
+            } finally { frame.close(); }
+        }
+    } catch {
+        self.postMessage({fallback:true});
+    } finally {
+        if (reader) { try { await reader.cancel(); } catch {} reader.releaseLock(); }
+        data.track?.stop();
+    }
+};
+
+</script>
+<script>
+const imaSteps = [7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,
+    107,118,130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,
+    1060,1166,1282,1411,1552,1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,
+    6484,7132,7845,8630,9493,10442,11487,12635,13899,15289,16818,18500,20350,22385,24623,27086,29794,32767];
+const imaChange = [-1,-1,-1,-1,2,4,6,8];
+
+function decodeWave(bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const id = offset => String.fromCharCode(...bytes.subarray(offset, offset + 4));
+    if (bytes.length < 44 || id(0) !== "RIFF" || id(8) !== "WAVE" || view.getUint32(4, true) + 8 !== bytes.length) {
+        throw new Error("Invalid WAV");
+    }
+    const chunks = new Map();
+    for (let offset = 12; offset + 8 <= bytes.length;) {
+        const size = view.getUint32(offset + 4, true), end = offset + 8 + size;
+        if (end > bytes.length) throw new Error("Invalid WAV chunk");
+        chunks.set(id(offset), {offset: offset + 8, size, end});
+        offset = end + size % 2;
+    }
+    const fmt = chunks.get("fmt "), fact = chunks.get("fact"), data = chunks.get("data");
+    if (!fmt || fmt.size < 16 || !data) throw new Error("Invalid WAV header");
+    const format = view.getUint16(fmt.offset, true);
+    if (format === 1) return bytes;
+    if (format !== 17 || fmt.size < 20 || !fact || fact.size < 4 ||
+        view.getUint16(fmt.offset + 2, true) !== 1 || view.getUint16(fmt.offset + 14, true) !== 4) {
+        throw new Error("Unsupported WAV format");
+    }
+    const rate = view.getUint32(fmt.offset + 4, true), blockSize = view.getUint16(fmt.offset + 12, true);
+    const perBlock = view.getUint16(fmt.offset + 18, true), samples = view.getUint32(fact.offset, true);
+    if (!rate || rate > 192000 || blockSize < 5 || perBlock !== (blockSize - 4) * 2 + 1 ||
+        !samples || data.size !== Math.ceil(samples / perBlock) * blockSize) throw new Error("Invalid ADPCM length");
+
+    const pcm = new Uint8Array(44 + samples * 2);
+    const wav = new DataView(pcm.buffer), text = new TextEncoder();
+    pcm.set(text.encode("RIFF"), 0);
+    pcm.set(text.encode("WAVEfmt "), 8);
+    pcm.set(text.encode("data"), 36);
+    wav.setUint32(4, pcm.length - 8, true);
+    wav.setUint32(16, 16, true);
+    wav.setUint16(20, 1, true);
+    wav.setUint16(22, 1, true);
+    wav.setUint32(24, rate, true);
+    wav.setUint32(28, rate * 2, true);
+    wav.setUint16(32, 2, true);
+    wav.setUint16(34, 16, true);
+    wav.setUint32(40, samples * 2, true);
+    let out = 44;
+    for (let start = data.offset; start < data.end; start += blockSize) {
+        let predictor = view.getInt16(start, true), index = bytes[start + 2];
+        if (index > 88) throw new Error("Invalid ADPCM block");
+        wav.setInt16(out, predictor, true);
+        out += 2;
+        for (let i = 1; i < perBlock && out < pcm.length; i++) {
+            const nibble = (bytes[start + 4 + ((i - 1) >> 1)] >> ((i - 1) % 2 * 4)) & 15;
+            const code = nibble & 7;
+            const delta = ((code * 2 + 1) * imaSteps[index]) >> 3;
+            predictor = Math.max(-32768, Math.min(32767, predictor + (nibble & 8 ? -delta : delta)));
+            index = Math.max(0, Math.min(88, index + imaChange[code]));
+            wav.setInt16(out, predictor, true);
+            out += 2;
+        }
+    }
+    return pcm;
+}
+
+const codeColumns = 128, codeRows = 64, rowBytes = 54, bytesPerPage = rowBytes * (codeRows - 2);
+
+function checksum(bytes) {
+    let a=1,b=0;
+    for (const byte of bytes) { a=(a+byte)%65521; b=(b+a)%65521; }
+    return b*65536+a;
+}
+
+function borderCandidates({data, width, height}) {
+    const step = Math.max(1, Math.floor(Math.min(width, height) / 540));
+    const w = Math.ceil(width / step), h = Math.ceil(height / step);
+    const mask = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+            const i = (y * step * width + x * step) * 4;
+            const red = data[i], green = data[i + 1], blue = data[i + 2];
+            if (red > 115 && blue > 115 && Math.min(red, blue) > green * 1.43 + 38 && Math.abs(red - blue) < 108) {
+                mask[y * w + x] = 1;
+            }
+        }
+    }
+    const pending = new Uint32Array(mask.length);
+    const shapes = [];
+    const include = index => { mask[index] = 0; pending[end++] = index; };
+    let end;
+    for (let seed = 0; seed < mask.length; seed++) {
+        if (!mask[seed]) continue;
+        end = 0;
+        include(seed);
+        let tl, tr, br, bl;
+        let topLeft = Infinity, topRight = -Infinity, bottomRight = -Infinity, bottomLeft = Infinity;
+        for (let index = 0; index < end; index++) {
+            const at = pending[index];
+            const x = at % w, y = Math.floor(at / w);
+            const sum = x + y, diff = x - y;
+            if (sum < topLeft) { topLeft = sum; tl = at; }
+            if (diff > topRight) { topRight = diff; tr = at; }
+            if (sum > bottomRight) { bottomRight = sum; br = at; }
+            if (diff < bottomLeft) { bottomLeft = diff; bl = at; }
+            if (x > 0 && mask[at - 1]) include(at - 1);
+            if (x < w - 1 && mask[at + 1]) include(at + 1);
+            if (y > 0 && mask[at - w]) include(at - w);
+            if (y < h - 1 && mask[at + w]) include(at + w);
+        }
+        if (end < 100 || new Set([tl, tr, br, bl]).size < 4) continue;
+        const corners = [tl, tr, br, bl].map(at => [at % w * step, Math.floor(at / w) * step]);
+        const area = Math.abs(corners.reduce((sum, [x, y], i) => {
+            const [nx, ny] = corners[(i + 1) % 4];
+            return sum + x * ny - y * nx;
+        }, 0)) / 2;
+        if (area >= 7000) shapes.push({corners, area});
+    }
+    return shapes.sort((left, right) => right.area - left.area).slice(0, 6);
+}
+
+function projection([tl, tr, br, bl], columns, rows) {
+    const dx1 = tr[0] - br[0], dy1 = tr[1] - br[1];
+    const dx2 = bl[0] - br[0], dy2 = bl[1] - br[1];
+    const sx = tl[0] - tr[0] + br[0] - bl[0], sy = tl[1] - tr[1] + br[1] - bl[1];
+    const determinant = dx1 * dy2 - dx2 * dy1;
+    if (Math.abs(determinant) < 1) return null;
+    const g = (sx * dy2 - dx2 * sy) / determinant;
+    const h = (dx1 * sy - sx * dy1) / determinant;
+    const a = tr[0] - tl[0] + g * tr[0], b = bl[0] - tl[0] + h * bl[0];
+    const d = tr[1] - tl[1] + g * tr[1], e = bl[1] - tl[1] + h * bl[1];
+    return (col, row) => {
+        const x = col / (columns + 2), y = row / (rows + 2);
+        const depth = g * x + h * y + 1;
+        return [(a * x + b * y + tl[0]) / depth, (d * x + e * y + tl[1]) / depth];
+    };
+}
+
+function swatches({data, width, height}, corners, columns, rows) {
+    const transform = projection(corners, columns, rows);
+    if (!transform) return null;
+    let markers=0;
+    for (const [col,row] of [[.5,.5],[columns+1.5,.5],[.5,rows+1.5],[columns+1.5,rows+1.5]]) {
+        const [x,y]=transform(col,row);
+        const i=4*(Math.floor(y)*width+Math.floor(x));
+        if (data[i]>110 && data[i+2]>110 && Math.min(data[i],data[i+2])>data[i+1]*1.4+30) markers++;
+    }
+    if (markers<3) return null;
+    function cell(col, row) {
+        const color = [0, 0, 0];
+        for (const [dx, dy] of [[0.5, 0.5], [0.4, 0.48], [0.61, 0.52]]) {
+            const [x, y] = transform(col + dx, row + dy);
+            if (x < 0 || y < 0 || x >= width || y >= height) return color;
+            const i = (Math.floor(y) * width + Math.floor(x)) * 4;
+            for (let channel = 0; channel < 3; channel++) color[channel] += data[i + channel] / 3;
+        }
+        return color;
+    }
+    const palette = Array.from({length: 16}, (_, i) => {
+        const samples = [];
+        for (let col=i; col<columns; col+=16) samples.push(cell(col+1, 1));
+        return [0, 1, 2].map(channel => {
+            const values = samples.map(rgb => rgb[channel]).sort((a,b) => a-b);
+            return values[Math.floor(values.length/2)];
+        });
+    });
+    function nibble(index) {
+        const color = cell(index % columns + 1, Math.floor(index / columns) + 2);
+        let best = -1, error = Infinity;
+        for (let i = 0; i < palette.length; i++) {
+            const swatch = palette[i];
+            const distance = (color[0] - swatch[0]) ** 2 + (color[1] - swatch[1]) ** 2 + (color[2] - swatch[2]) ** 2;
+            if (distance < error) { error = distance; best = i; }
+        }
+        return best;
+    }
+    return i => nibble(2*i)*16 + nibble(2*i+1);
+}
+
+function legacyPacket(image, corners) {
+    const read = swatches(image, corners, 72, 42);
+    if (!read || read(0)!==71 || read(1)!==65) return null;
+    const raw = new Uint8Array(1476);
+    for (let i = 0; i < 16; i++) raw[i] = read(i);
+    if (raw[0] !== 71 || raw[1] !== 65) return null;
+    const header = new DataView(raw.buffer);
+    const hash = header.getUint32(2, true), page = header.getUint16(6, true);
+    const total = header.getUint16(8, true), size = header.getUint16(10, true);
+    if (!total || !page || page > total || !size || size > 1460 ||
+        (page < total && size !== 1460)) return null;
+    for (let i = 16; i < 16 + size; i++) raw[i] = read(i);
+    const payload = raw.slice(16, 16 + size);
+    if (checksum(payload) !== header.getUint32(12, true)) return null;
+    return {hash, page, total, payload};
+}
+
+const gfExp = new Uint8Array(510), gfLog = new Uint8Array(256);
+for (let i=0, x=1; i<255; i++) {
+    gfExp[i] = gfExp[i+255] = x;
+    gfLog[x] = i;
+    x <<= 1;
+    if (x >= 256) x ^= 0x11d;
+}
+const gfMul = (a,b) => a && b ? gfExp[gfLog[a]+gfLog[b]] : 0;
+const gfDiv = (a,b) => a ? gfExp[gfLog[a]+255-gfLog[b]] : 0;
+
+function syndromes(block) {
+    return Array.from({length:8}, (_, i) => {
+        let v=0;
+        for (const b of block) v=gfMul(v,gfExp[i]) ^ b;
+        return v;
+    });
+}
+
+// The shortened Reed-Solomon code has roots alpha^0 through alpha^7.
+function correct(block) {
+    const s=syndromes(block);
+    if (s.every(v => !v)) return true;
+    let locator=[1], previous=[1], degree=0, distance=1, last=1;
+    for (let i=0; i<s.length; i++) {
+        let error=s[i];
+        for (let j=1; j<=degree; j++) error ^= gfMul(locator[j] || 0,s[i-j]);
+        if (!error) { distance++; continue; }
+        const saved=locator.slice(), scale=gfDiv(error,last);
+        for (let j=0; j<previous.length; j++) locator[j+distance]=(locator[j+distance] || 0)^gfMul(scale,previous[j]);
+        if (2*degree<=i) {
+            degree=i+1-degree; previous=saved; last=error; distance=1;
+        } else distance++;
+    }
+    if (degree<1 || degree>4) return false;
+    const powers=[], positions=[];
+    for (let i=0; i<block.length; i++) {
+        const power=block.length-1-i, inv=gfExp[(255-power)%255];
+        let v=0;
+        for (let j=degree; j>=0; j--) v=gfMul(v,inv)^(locator[j] || 0);
+        if (!v) { positions.push(i); powers.push(power); }
+    }
+    if (positions.length!==degree) return false;
+    const system=Array.from({length:degree},(_,r) => [...powers.map(p => gfExp[(p*r)%255]),s[r]]);
+    for (let j=0; j<degree; j++) {
+        const pivot=system.findIndex((row,i) => i>=j && row[j]);
+        if (pivot===-1) return false;
+        [system[j],system[pivot]]=[system[pivot],system[j]];
+        const divisor=system[j][j];
+        for (let k=j; k<=degree; k++) system[j][k]=gfDiv(system[j][k],divisor);
+        for (let i=0; i<degree; i++) {
+            if (i===j || !system[i][j]) continue;
+            const factor=system[i][j];
+            for (let k=j; k<=degree; k++) system[i][k]^=gfMul(factor,system[j][k]);
+        }
+    }
+    for (let j=0; j<degree; j++) block[positions[j]]^=system[j][degree];
+    return syndromes(block).every(v => !v);
+}
+
+function scanPacket(image, corners) {
+    const read=swatches(image,corners,codeColumns,codeRows);
+    if (!read) return null;
+    function header(offset) {
+        const bytes=Uint8Array.from({length:24},(_,i) => read(offset+i));
+        if (!correct(bytes) || bytes[0]!==71 || bytes[1]!==66) return null;
+        const h=new DataView(bytes.buffer);
+        const page=h.getUint16(6,true), total=h.getUint16(8,true), size=h.getUint16(10,true);
+        if (!page || page>total || size<1 || size>bytesPerPage || (page<total && size!==bytesPerPage)) return null;
+        return {hash:h.getUint32(2,true), page,total,size, pageHash:h.getUint32(12,true)};
+    }
+    const packet=header(0) || header(24);
+    if (!packet) return null;
+    packet.rows=new Map();
+    const n=Math.ceil(packet.size/rowBytes);
+    for (let row=0; row<n; row++) {
+        const block=Uint8Array.from({length:64},(_,i) => read(64*(row+1)+i));
+        if (!correct(block)) continue;
+        let a=packet.page%255, b=(Math.floor(packet.page/255)+row)%255;
+        for (let i=0; i<rowBytes; i++) { a=(a+block[i])%255; b=(b+a)%255; }
+        if (a===block[rowBytes] && b===block[rowBytes+1]) packet.rows.set(row,block.slice(0,Math.min(rowBytes,packet.size-row*rowBytes)));
+    }
+    return packet;
+}
+
+function collectRows(partial, packet) {
+    if (packet.payload) return packet.payload;
+    let entry=partial.get(packet.page);
+    if (!entry || entry.hash!==packet.pageHash || entry.size!==packet.size) {
+        entry={hash:packet.pageHash,size:packet.size,rows:new Map()};
+        partial.set(packet.page,entry);
+    }
+    for (const [index,row] of packet.rows) entry.rows.set(index,row);
+    if (entry.rows.size!==Math.ceil(packet.size/rowBytes)) return null;
+    const bytes=new Uint8Array(packet.size);
+    for (const [index,row] of entry.rows) bytes.set(row,index*rowBytes);
+    partial.delete(packet.page);
+    return checksum(bytes)===entry.hash ? bytes : null;
+}
+
+let lastBoard;
+function readBlock(image) {
+    if (lastBoard && lastBoard.width===image.width && lastBoard.height===image.height) {
+        const p=lastBoard.reader(image,lastBoard.corners);
+        if (p) return p;
+    }
+    const candidates=borderCandidates(image);
+    for (const {corners} of candidates) {
+        for (let rotation=0; rotation<4; rotation++) {
+            const ordered=corners.slice(rotation).concat(corners.slice(0,rotation));
+            for (const reader of [scanPacket,legacyPacket]) {
+                const packet=reader(image,ordered);
+                if (packet) {
+                    lastBoard={width:image.width,height:image.height,corners:ordered,reader};
+                    return packet;
+                }
+            }
+        }
+    }
+    throw new Error("Looking for a complete frame…");
+}
+
+
+const prefix = "data:audio/wav;base64,";
+const element = id => document.getElementById(id);
+const status = element("status");
+const audio = element("audio");
+const save = element("save");
+let currentUrl, scan, capture;
+
+function audioLink(text) {
+    const parts = new Map();
+    let count = 0;
+    for (const match of text.matchAll(/GENTHV-WAV (\d+)\/(\d+) ([\w+/=,:;]+)/g)) {
+        const index = Number(match[1]), total = Number(match[2]);
+        if (index === 1) { parts.clear(); count = total; }
+        if (index >= 1 && index <= count && count === total) parts.set(index, match[3]);
+    }
+    if (count > 0) {
+        if (parts.size !== count) throw new Error("Some audio link lines are missing.");
+        return Array.from({length: count}, (_, i) => parts.get(i + 1)).join("");
+    }
+    return text.replace(/\s/g, "");
+}
+
+function wavBytes(link) {
+    if (!link.startsWith(prefix)) throw new Error("Enter a GenthV WAV audio link.");
+    const binary = atob(link.slice(prefix.length));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+}
+
+function loadAudio(source) {
+    const wav = decodeWave(typeof source === "string" ? wavBytes(source) : source);
+    if (currentUrl) URL.revokeObjectURL(currentUrl);
+    currentUrl = URL.createObjectURL(new Blob([wav], {type: "audio/wav"}));
+    audio.src = save.href = currentUrl;
+    element("download").hidden = false;
+    status.textContent = "Audio ready.";
+}
+
+function acceptPacket(packet) {
+    if (!scan || packet.hash !== scan.hash || packet.total !== scan.total) {
+        scan = {hash: packet.hash, total: packet.total, pages: new Map(), partial: new Map()};
+    }
+    if (scan.pages.has(packet.page)) return false;
+    const payload=collectRows(scan.partial,packet);
+    element("reset").hidden = false;
+    if (!payload) {
+        status.textContent = `Scanned ${scan.pages.size} / ${scan.total} frames · Reading frame ${packet.page}`;
+        return false;
+    }
+    scan.pages.set(packet.page,payload);
+    if (scan.pages.size !== scan.total) {
+        status.textContent = `Scanned ${scan.pages.size} / ${scan.total} frames`;
+        return false;
+    }
+    const order = Array.from({length: scan.total}, (_, i) => scan.pages.get(i + 1));
+    const bytes = new Uint8Array(order.reduce((length, page) => length + page.length, 0));
+    let offset = 0;
+    for (const page of order) { bytes.set(page, offset); offset += page.length; }
+    if (checksum(bytes) !== scan.hash) {
+        scan = undefined;
+        status.textContent = "Checksum mismatch";
+        return false;
+    }
+    scan = undefined;
+    element("reset").hidden = true;
+    stopCapture();
+    try { loadAudio(bytes); }
+    catch (error) { status.textContent = error.message; }
+    return true;
+}
+
+function stopCapture() {
+    if (!capture) return;
+    const session = capture;
+    capture = undefined;
+    clearTimeout(session.timer);
+    releaseFrameReader(session);
+    session.stream?.getTracks().forEach(track => track.stop());
+    const preview = element("preview");
+    preview.srcObject = null;
+    preview.hidden = true;
+    element("screen").disabled = false;
+    element("camera").disabled = false;
+    element("stop").hidden = true;
+}
+
+function releaseFrameReader(session) {
+    clearTimeout(session.readerTimer);
+    session.worker?.terminate();
+    if (session.workerUrl) URL.revokeObjectURL(session.workerUrl);
+    try { session.readerTrack?.stop(); } catch {}
+    session.worker=session.readerTrack=session.workerUrl=undefined;
+}
+
+function readTrack(session,track,fallback) {
+    if (typeof Worker==="undefined" || typeof OffscreenCanvas==="undefined") { fallback(); return; }
+    function usePreview() {
+        if (!session.worker) return;
+        releaseFrameReader(session);
+        if (capture===session) fallback();
+    }
+    try {
+        session.workerUrl=URL.createObjectURL(new Blob([element("frame-reader").textContent],{type:"text/javascript"}));
+        session.worker=new Worker(session.workerUrl);
+        session.readerTrack=track.clone();
+        session.worker.onmessage=({data}) => {
+            if (capture!==session) return;
+            if (data.ready) clearTimeout(session.readerTimer);
+            else if (data.fallback) usePreview();
+            else if (data.packet) acceptPacket(data.packet);
+        };
+        session.worker.onerror=usePreview;
+        if (typeof MediaStreamTrackProcessor!=="undefined") {
+            const frames=new MediaStreamTrackProcessor({track:session.readerTrack,maxBufferSize:1}).readable;
+            session.worker.postMessage({frames},[frames]);
+        } else session.worker.postMessage({track:session.readerTrack},[session.readerTrack]);
+        session.readerTimer=setTimeout(usePreview,2000);
+    } catch {
+        releaseFrameReader(session);
+        fallback();
+    }
+}
+
+async function startCapture(camera) {
+    if (capture) return;
+    const devices = navigator.mediaDevices;
+    if (!(camera ? devices?.getUserMedia : devices?.getDisplayMedia)) {
+        status.textContent = "Live capture is unavailable in this browser.";
+        return;
+    }
+    const session = {};
+    capture = session;
+    element("reset").hidden = !scan;
+    element("screen").disabled = true;
+    element("camera").disabled = true;
+    status.textContent = camera ? "Starting the camera…" : "Choose the game window in the browser’s sharing dialog.";
+    try {
+        const stream = camera
+            ? await devices.getUserMedia({video: {facingMode: {ideal: "environment"}}, audio: false})
+            : await devices.getDisplayMedia({video: {displaySurface: "window", frameRate: {ideal: 15}},
+                audio: false, systemAudio: "exclude", selfBrowserSurface: "exclude"});
+        if (capture !== session) { stream.getTracks().forEach(track => track.stop()); return; }
+        session.stream = stream;
+        const track=stream.getVideoTracks()[0];
+        if ("contentHint" in track) track.contentHint = "detail";
+        element("stop").hidden = false;
+        const preview = element("preview");
+        preview.srcObject = stream;
+        preview.hidden = false;
+        void preview.play().catch(() => {});
+        if (capture !== session) return;
+        stream.getVideoTracks()[0].addEventListener("ended", () => {
+            if (capture === session) { stopCapture(); status.textContent = camera ? "Camera disconnected." : "Sharing ended."; }
+        }, {once: true});
+        const canvas = document.createElement("canvas");
+        const context = canvas.getContext("2d", {willReadFrequently: true});
+        status.textContent = "Looking for the pink border…";
+        let grabber;
+        function scanPixels(source,width,height) {
+            const scale=Math.min(1,2048/Math.max(width,height));
+            const w=Math.round(width*scale),h=Math.round(height*scale);
+            if (canvas.width!==w || canvas.height!==h) { canvas.width=w; canvas.height=h; }
+            context.drawImage(source,0,0,w,h);
+            try { return acceptPacket(readBlock(context.getImageData(0,0,w,h))); }
+            catch (error) { if (!scan) status.textContent=error.message; return false; }
+        }
+        async function scanFrame() {
+            if (capture !== session) return;
+            let bitmap;
+            if (grabber) {
+                try { bitmap=await grabber.grabFrame(); } catch { grabber=undefined; }
+            }
+            try {
+                if (capture!==session) return;
+                if (bitmap) { if (scanPixels(bitmap,bitmap.width,bitmap.height)) return; }
+                else if (preview.videoWidth && preview.readyState>=2 && scanPixels(preview,preview.videoWidth,preview.videoHeight)) return;
+            } finally {
+                bitmap?.close();
+            }
+            session.timer=setTimeout(scanFrame,75);
+        }
+        readTrack(session,track,() => {
+            if (typeof ImageCapture!=="undefined") { try { grabber=new ImageCapture(track); } catch {} }
+            void scanFrame();
+        });
+    } catch (error) {
+        if (capture !== session) return;
+        stopCapture();
+        status.textContent = error.name === "NotAllowedError" ? "Sharing was cancelled or blocked by the browser."
+            : (error.name === "NotFoundError" ? "No capture source was found." : error.message);
+    }
+}
+
+element("open").addEventListener("click", () => {
+    try { loadAudio(audioLink(element("uri").value)); }
+    catch (error) { status.textContent = error.message; }
+});
+element("reset").addEventListener("click", () => {
+    scan = undefined;
+    element("reset").hidden = true;
+    status.textContent = "";
+});
+element("screen").addEventListener("click", () => void startCapture(false));
+element("camera").addEventListener("click", () => void startCapture(true));
+element("stop").addEventListener("click", () => { stopCapture(); status.textContent = "Scan stopped."; });
+window.addEventListener("pagehide", stopCapture);
+
+</script>
+</html>
