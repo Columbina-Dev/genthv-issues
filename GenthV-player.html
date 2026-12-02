@@ -46,7 +46,79 @@
   </details>
 </main>
 <script type="text/plain" id="frame-reader">
-const codeColumns = 128, codeRows = 64, rowBytes = 54, bytesPerPage = rowBytes * (codeRows - 2);
+const scanFormats = [
+    {columns:136, rows:68, magic:67},
+    {columns:128, rows:64, magic:66}
+];
+
+function isMarker(r,g,b) {
+    const low=Math.min(r,b), high=Math.max(r,b);
+    return low>48 && low>g*1.23+15 && low>high*.48;
+}
+
+// Keep the outside of each component. A rotated rectangle can have the
+// same pixel at two of its diagonal extrema, especially near 45 degrees.
+function boardCorners(points,length,width,height,step) {
+    const left=new Int32Array(height).fill(width), right=new Int32Array(height).fill(-1);
+    const top=new Int32Array(width).fill(0x7fffffff), bottom=new Int32Array(width).fill(-1);
+    for(let i=0;i<length;i++) {
+        const x=points[i]%width, y=Math.floor(points[i]/width);
+        if(x<left[y])left[y]=x;
+        if(x>right[y])right[y]=x;
+        if(y<top[x])top[x]=y;
+        if(y>bottom[x])bottom[x]=y;
+    }
+    const cross=(a,b,c)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+    const chain=(start,end,inc,edge)=>{
+        const result=[];
+        for(let x=start;x!==end;x+=inc) {
+            if(bottom[x]<0)continue;
+            const p=[x,edge[x]];
+            while(result.length>=2 && cross(result.at(-2),result.at(-1),p)<=0)result.pop();
+            result.push(p);
+        }
+        return result;
+    };
+    const hull=chain(0,width,1,top);
+    for(const p of chain(width-1,-1,-1,bottom))
+        if(hull.at(-1)[0]!==p[0] || hull.at(-1)[1]!==p[1])hull.push(p);
+    if(hull.length>1 && hull[0][0]===hull.at(-1)[0] && hull[0][1]===hull.at(-1)[1])hull.pop();
+    while(hull.length>4) {
+        let remove=0,area=Infinity;
+        for(let i=0;i<hull.length;i++) {
+            const cost=Math.abs(cross(hull[(i+hull.length-1)%hull.length],hull[i],hull[(i+1)%hull.length]));
+            if(cost<area){area=cost;remove=i;}
+        }
+        hull.splice(remove,1);
+    }
+    if (hull.length!==4) return [];
+    // Fit the long straight section of each outer edge. Rounded corner
+    // pixels and staircase aliasing otherwise displace a corner by several cells.
+    const cx=hull.reduce((s,p)=>s+p[0],0)/4, cy=hull.reduce((s,p)=>s+p[1],0)/4;
+    const lines=hull.map(([x,y],i)=>{
+        const [nx,ny]=hull[(i+1)%4], horizontal=Math.abs(nx-x)>=Math.abs(ny-y);
+        const first=horizontal?x:y, last=horizontal?nx:ny;
+        const lo=Math.min(first,last), hi=Math.max(first,last), margin=(hi-lo)*.13;
+        const mid=(lo+hi)/2;
+        const side=horizontal ? (cy>y+(cx-x)*(ny-y)/(nx-x)?top:bottom)
+            : (cx>x+(cy-y)*(nx-x)/(ny-y)?left:right);
+        let n=0, sum=0, sumT=0, square=0, product=0;
+        for(let j=Math.ceil(lo+margin);j<=hi-margin;j++) {
+            const t=j-mid, value=side[j];
+            n++; sum+=value; sumT+=t; square+=t*t; product+=t*value;
+        }
+        const slope=(n*product-sumT*sum)/(n*square-sumT*sumT);
+        const intercept=(sum-slope*sumT)/n-slope*mid;
+        return horizontal ? [-slope,1,intercept] : [1,-slope,intercept];
+    });
+    return hull.map((p,i)=>{
+        const [a,b,c]=lines[(i+3)%4], [d,e,f]=lines[i], det=a*e-b*d;
+        const x=(c*e-b*f)/det, y=(a*f-c*d)/det;
+        if (!Number.isFinite(x+y) || Math.hypot(x-p[0],y-p[1])>Math.min(width,height)*.06)
+            return [p[0]*step+.5,p[1]*step+.5];
+        return [x*step+.5,y*step+.5];
+    });
+}
 
 function checksum(bytes) {
     let a=1,b=0;
@@ -62,7 +134,7 @@ function borderCandidates({data, width, height}) {
         for (let x = 0; x < w; x++) {
             const i = (y * step * width + x * step) * 4;
             const red = data[i], green = data[i + 1], blue = data[i + 2];
-            if (red > 115 && blue > 115 && Math.min(red, blue) > green * 1.43 + 38 && Math.abs(red - blue) < 108) {
+            if (isMarker(red,green,blue)) {
                 mask[y * w + x] = 1;
             }
         }
@@ -75,23 +147,17 @@ function borderCandidates({data, width, height}) {
         if (!mask[seed]) continue;
         end = 0;
         include(seed);
-        let tl, tr, br, bl;
-        let topLeft = Infinity, topRight = -Infinity, bottomRight = -Infinity, bottomLeft = Infinity;
         for (let index = 0; index < end; index++) {
             const at = pending[index];
             const x = at % w, y = Math.floor(at / w);
-            const sum = x + y, diff = x - y;
-            if (sum < topLeft) { topLeft = sum; tl = at; }
-            if (diff > topRight) { topRight = diff; tr = at; }
-            if (sum > bottomRight) { bottomRight = sum; br = at; }
-            if (diff < bottomLeft) { bottomLeft = diff; bl = at; }
             if (x > 0 && mask[at - 1]) include(at - 1);
             if (x < w - 1 && mask[at + 1]) include(at + 1);
             if (y > 0 && mask[at - w]) include(at - w);
             if (y < h - 1 && mask[at + w]) include(at + w);
         }
-        if (end < 100 || new Set([tl, tr, br, bl]).size < 4) continue;
-        const corners = [tl, tr, br, bl].map(at => [at % w * step, Math.floor(at / w) * step]);
+        if (end < 100) continue;
+        const corners=boardCorners(pending,end,w,h,step);
+        if(corners.length!==4)continue;
         const area = Math.abs(corners.reduce((sum, [x, y], i) => {
             const [nx, ny] = corners[(i + 1) % 4];
             return sum + x * ny - y * nx;
@@ -125,16 +191,16 @@ function swatches({data, width, height}, corners, columns, rows) {
     for (const [col,row] of [[.5,.5],[columns+1.5,.5],[.5,rows+1.5],[columns+1.5,rows+1.5]]) {
         const [x,y]=transform(col,row);
         const i=4*(Math.floor(y)*width+Math.floor(x));
-        if (data[i]>110 && data[i+2]>110 && Math.min(data[i],data[i+2])>data[i+1]*1.4+30) markers++;
+        if (isMarker(data[i],data[i+1],data[i+2])) markers++;
     }
     if (markers<3) return null;
     function cell(col, row) {
         const color = [0, 0, 0];
-        for (const [dx, dy] of [[0.5, 0.5], [0.4, 0.48], [0.61, 0.52]]) {
+        for (const [dx, dy] of [[0.5, 0.5], [0.32, 0.33], [0.68, 0.33], [0.32, 0.67], [0.68, 0.67]]) {
             const [x, y] = transform(col + dx, row + dy);
             if (x < 0 || y < 0 || x >= width || y >= height) return color;
             const i = (Math.floor(y) * width + Math.floor(x)) * 4;
-            for (let channel = 0; channel < 3; channel++) color[channel] += data[i + channel] / 3;
+            for (let channel = 0; channel < 3; channel++) color[channel] += data[i + channel] / 5;
         }
         return color;
     }
@@ -235,12 +301,13 @@ function correct(block) {
     return syndromes(block).every(v => !v);
 }
 
-function scanPacket(image, corners) {
+function scanPacket(image, corners, {columns:codeColumns,rows:codeRows,magic}) {
+    const lineBytes=codeColumns/2, rowBytes=lineBytes-10, bytesPerPage=rowBytes*(codeRows-2);
     const read=swatches(image,corners,codeColumns,codeRows);
     if (!read) return null;
     function header(offset) {
         const bytes=Uint8Array.from({length:24},(_,i) => read(offset+i));
-        if (!correct(bytes) || bytes[0]!==71 || bytes[1]!==66) return null;
+        if (!correct(bytes) || bytes[0]!==71 || bytes[1]!==magic) return null;
         const h=new DataView(bytes.buffer);
         const page=h.getUint16(6,true), total=h.getUint16(8,true), size=h.getUint16(10,true);
         if (!page || page>total || size<1 || size>bytesPerPage || (page<total && size!==bytesPerPage)) return null;
@@ -249,9 +316,10 @@ function scanPacket(image, corners) {
     const packet=header(0) || header(24);
     if (!packet) return null;
     packet.rows=new Map();
+    packet.rowBytes=rowBytes;
     const n=Math.ceil(packet.size/rowBytes);
     for (let row=0; row<n; row++) {
-        const block=Uint8Array.from({length:64},(_,i) => read(64*(row+1)+i));
+        const block=Uint8Array.from({length:lineBytes},(_,i) => read(lineBytes*(row+1)+i));
         if (!correct(block)) continue;
         let a=packet.page%255, b=(Math.floor(packet.page/255)+row)%255;
         for (let i=0; i<rowBytes; i++) { a=(a+block[i])%255; b=(b+a)%255; }
@@ -262,6 +330,7 @@ function scanPacket(image, corners) {
 
 function collectRows(partial, packet) {
     if (packet.payload) return packet.payload;
+    const rowBytes=packet.rowBytes;
     let entry=partial.get(packet.page);
     if (!entry || entry.hash!==packet.pageHash || entry.size!==packet.size) {
         entry={hash:packet.pageHash,size:packet.size,rows:new Map()};
@@ -276,25 +345,31 @@ function collectRows(partial, packet) {
 }
 
 let lastBoard;
+const packetReaders=[...scanFormats.map(format=>(image,corners)=>scanPacket(image,corners,format)),legacyPacket];
 function readBlock(image) {
+    let best;
     if (lastBoard && lastBoard.width===image.width && lastBoard.height===image.height) {
         const p=lastBoard.reader(image,lastBoard.corners);
-        if (p) return p;
+        if (p && (p.payload || p.rows.size===Math.ceil(p.size/p.rowBytes))) return p;
+        best=p;
     }
     const candidates=borderCandidates(image);
     for (const {corners} of candidates) {
-        for (let rotation=0; rotation<4; rotation++) {
-            const ordered=corners.slice(rotation).concat(corners.slice(0,rotation));
-            for (const reader of [scanPacket,legacyPacket]) {
+        for (const winding of [corners,[...corners].reverse()]) for (let rotation=0; rotation<4; rotation++) {
+            const ordered=winding.slice(rotation).concat(winding.slice(0,rotation));
+            for (const reader of packetReaders) {
                 const packet=reader(image,ordered);
                 if (packet) {
-                    lastBoard={width:image.width,height:image.height,corners:ordered,reader};
-                    return packet;
+                    if (!best || packet.payload || packet.rows.size>=best.rows.size) {
+                        lastBoard={width:image.width,height:image.height,corners:ordered,reader};
+                        return packet;
+                    }
                 }
             }
         }
     }
-    throw new Error("Looking for a complete frame…");
+    if(best)return best;
+    throw new Error("Keep the full pink border in view and move closer.");
 }
 
 
@@ -311,7 +386,7 @@ self.onmessage = async ({data}) => {
             const {done,value:frame}=await reader.read();
             if (done) { self.postMessage({fallback:true}); break; }
             try {
-                const scale=Math.min(1,2048/Math.max(frame.displayWidth,frame.displayHeight));
+                const scale=Math.min(1,(data.camera?2560:2048)/Math.max(frame.displayWidth,frame.displayHeight));
                 const width=Math.max(1,Math.round(frame.displayWidth*scale));
                 const height=Math.max(1,Math.round(frame.displayHeight*scale));
                 if (canvas.width!==width || canvas.height!==height) { canvas.width=width; canvas.height=height; }
@@ -397,7 +472,79 @@ function decodeWave(bytes) {
     return pcm;
 }
 
-const codeColumns = 128, codeRows = 64, rowBytes = 54, bytesPerPage = rowBytes * (codeRows - 2);
+const scanFormats = [
+    {columns:136, rows:68, magic:67},
+    {columns:128, rows:64, magic:66}
+];
+
+function isMarker(r,g,b) {
+    const low=Math.min(r,b), high=Math.max(r,b);
+    return low>48 && low>g*1.23+15 && low>high*.48;
+}
+
+// Keep the outside of each component. A rotated rectangle can have the
+// same pixel at two of its diagonal extrema, especially near 45 degrees.
+function boardCorners(points,length,width,height,step) {
+    const left=new Int32Array(height).fill(width), right=new Int32Array(height).fill(-1);
+    const top=new Int32Array(width).fill(0x7fffffff), bottom=new Int32Array(width).fill(-1);
+    for(let i=0;i<length;i++) {
+        const x=points[i]%width, y=Math.floor(points[i]/width);
+        if(x<left[y])left[y]=x;
+        if(x>right[y])right[y]=x;
+        if(y<top[x])top[x]=y;
+        if(y>bottom[x])bottom[x]=y;
+    }
+    const cross=(a,b,c)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
+    const chain=(start,end,inc,edge)=>{
+        const result=[];
+        for(let x=start;x!==end;x+=inc) {
+            if(bottom[x]<0)continue;
+            const p=[x,edge[x]];
+            while(result.length>=2 && cross(result.at(-2),result.at(-1),p)<=0)result.pop();
+            result.push(p);
+        }
+        return result;
+    };
+    const hull=chain(0,width,1,top);
+    for(const p of chain(width-1,-1,-1,bottom))
+        if(hull.at(-1)[0]!==p[0] || hull.at(-1)[1]!==p[1])hull.push(p);
+    if(hull.length>1 && hull[0][0]===hull.at(-1)[0] && hull[0][1]===hull.at(-1)[1])hull.pop();
+    while(hull.length>4) {
+        let remove=0,area=Infinity;
+        for(let i=0;i<hull.length;i++) {
+            const cost=Math.abs(cross(hull[(i+hull.length-1)%hull.length],hull[i],hull[(i+1)%hull.length]));
+            if(cost<area){area=cost;remove=i;}
+        }
+        hull.splice(remove,1);
+    }
+    if (hull.length!==4) return [];
+    // Fit the long straight section of each outer edge. Rounded corner
+    // pixels and staircase aliasing otherwise displace a corner by several cells.
+    const cx=hull.reduce((s,p)=>s+p[0],0)/4, cy=hull.reduce((s,p)=>s+p[1],0)/4;
+    const lines=hull.map(([x,y],i)=>{
+        const [nx,ny]=hull[(i+1)%4], horizontal=Math.abs(nx-x)>=Math.abs(ny-y);
+        const first=horizontal?x:y, last=horizontal?nx:ny;
+        const lo=Math.min(first,last), hi=Math.max(first,last), margin=(hi-lo)*.13;
+        const mid=(lo+hi)/2;
+        const side=horizontal ? (cy>y+(cx-x)*(ny-y)/(nx-x)?top:bottom)
+            : (cx>x+(cy-y)*(nx-x)/(ny-y)?left:right);
+        let n=0, sum=0, sumT=0, square=0, product=0;
+        for(let j=Math.ceil(lo+margin);j<=hi-margin;j++) {
+            const t=j-mid, value=side[j];
+            n++; sum+=value; sumT+=t; square+=t*t; product+=t*value;
+        }
+        const slope=(n*product-sumT*sum)/(n*square-sumT*sumT);
+        const intercept=(sum-slope*sumT)/n-slope*mid;
+        return horizontal ? [-slope,1,intercept] : [1,-slope,intercept];
+    });
+    return hull.map((p,i)=>{
+        const [a,b,c]=lines[(i+3)%4], [d,e,f]=lines[i], det=a*e-b*d;
+        const x=(c*e-b*f)/det, y=(a*f-c*d)/det;
+        if (!Number.isFinite(x+y) || Math.hypot(x-p[0],y-p[1])>Math.min(width,height)*.06)
+            return [p[0]*step+.5,p[1]*step+.5];
+        return [x*step+.5,y*step+.5];
+    });
+}
 
 function checksum(bytes) {
     let a=1,b=0;
@@ -413,7 +560,7 @@ function borderCandidates({data, width, height}) {
         for (let x = 0; x < w; x++) {
             const i = (y * step * width + x * step) * 4;
             const red = data[i], green = data[i + 1], blue = data[i + 2];
-            if (red > 115 && blue > 115 && Math.min(red, blue) > green * 1.43 + 38 && Math.abs(red - blue) < 108) {
+            if (isMarker(red,green,blue)) {
                 mask[y * w + x] = 1;
             }
         }
@@ -426,23 +573,17 @@ function borderCandidates({data, width, height}) {
         if (!mask[seed]) continue;
         end = 0;
         include(seed);
-        let tl, tr, br, bl;
-        let topLeft = Infinity, topRight = -Infinity, bottomRight = -Infinity, bottomLeft = Infinity;
         for (let index = 0; index < end; index++) {
             const at = pending[index];
             const x = at % w, y = Math.floor(at / w);
-            const sum = x + y, diff = x - y;
-            if (sum < topLeft) { topLeft = sum; tl = at; }
-            if (diff > topRight) { topRight = diff; tr = at; }
-            if (sum > bottomRight) { bottomRight = sum; br = at; }
-            if (diff < bottomLeft) { bottomLeft = diff; bl = at; }
             if (x > 0 && mask[at - 1]) include(at - 1);
             if (x < w - 1 && mask[at + 1]) include(at + 1);
             if (y > 0 && mask[at - w]) include(at - w);
             if (y < h - 1 && mask[at + w]) include(at + w);
         }
-        if (end < 100 || new Set([tl, tr, br, bl]).size < 4) continue;
-        const corners = [tl, tr, br, bl].map(at => [at % w * step, Math.floor(at / w) * step]);
+        if (end < 100) continue;
+        const corners=boardCorners(pending,end,w,h,step);
+        if(corners.length!==4)continue;
         const area = Math.abs(corners.reduce((sum, [x, y], i) => {
             const [nx, ny] = corners[(i + 1) % 4];
             return sum + x * ny - y * nx;
@@ -476,16 +617,16 @@ function swatches({data, width, height}, corners, columns, rows) {
     for (const [col,row] of [[.5,.5],[columns+1.5,.5],[.5,rows+1.5],[columns+1.5,rows+1.5]]) {
         const [x,y]=transform(col,row);
         const i=4*(Math.floor(y)*width+Math.floor(x));
-        if (data[i]>110 && data[i+2]>110 && Math.min(data[i],data[i+2])>data[i+1]*1.4+30) markers++;
+        if (isMarker(data[i],data[i+1],data[i+2])) markers++;
     }
     if (markers<3) return null;
     function cell(col, row) {
         const color = [0, 0, 0];
-        for (const [dx, dy] of [[0.5, 0.5], [0.4, 0.48], [0.61, 0.52]]) {
+        for (const [dx, dy] of [[0.5, 0.5], [0.32, 0.33], [0.68, 0.33], [0.32, 0.67], [0.68, 0.67]]) {
             const [x, y] = transform(col + dx, row + dy);
             if (x < 0 || y < 0 || x >= width || y >= height) return color;
             const i = (Math.floor(y) * width + Math.floor(x)) * 4;
-            for (let channel = 0; channel < 3; channel++) color[channel] += data[i + channel] / 3;
+            for (let channel = 0; channel < 3; channel++) color[channel] += data[i + channel] / 5;
         }
         return color;
     }
@@ -586,12 +727,13 @@ function correct(block) {
     return syndromes(block).every(v => !v);
 }
 
-function scanPacket(image, corners) {
+function scanPacket(image, corners, {columns:codeColumns,rows:codeRows,magic}) {
+    const lineBytes=codeColumns/2, rowBytes=lineBytes-10, bytesPerPage=rowBytes*(codeRows-2);
     const read=swatches(image,corners,codeColumns,codeRows);
     if (!read) return null;
     function header(offset) {
         const bytes=Uint8Array.from({length:24},(_,i) => read(offset+i));
-        if (!correct(bytes) || bytes[0]!==71 || bytes[1]!==66) return null;
+        if (!correct(bytes) || bytes[0]!==71 || bytes[1]!==magic) return null;
         const h=new DataView(bytes.buffer);
         const page=h.getUint16(6,true), total=h.getUint16(8,true), size=h.getUint16(10,true);
         if (!page || page>total || size<1 || size>bytesPerPage || (page<total && size!==bytesPerPage)) return null;
@@ -600,9 +742,10 @@ function scanPacket(image, corners) {
     const packet=header(0) || header(24);
     if (!packet) return null;
     packet.rows=new Map();
+    packet.rowBytes=rowBytes;
     const n=Math.ceil(packet.size/rowBytes);
     for (let row=0; row<n; row++) {
-        const block=Uint8Array.from({length:64},(_,i) => read(64*(row+1)+i));
+        const block=Uint8Array.from({length:lineBytes},(_,i) => read(lineBytes*(row+1)+i));
         if (!correct(block)) continue;
         let a=packet.page%255, b=(Math.floor(packet.page/255)+row)%255;
         for (let i=0; i<rowBytes; i++) { a=(a+block[i])%255; b=(b+a)%255; }
@@ -613,6 +756,7 @@ function scanPacket(image, corners) {
 
 function collectRows(partial, packet) {
     if (packet.payload) return packet.payload;
+    const rowBytes=packet.rowBytes;
     let entry=partial.get(packet.page);
     if (!entry || entry.hash!==packet.pageHash || entry.size!==packet.size) {
         entry={hash:packet.pageHash,size:packet.size,rows:new Map()};
@@ -627,25 +771,31 @@ function collectRows(partial, packet) {
 }
 
 let lastBoard;
+const packetReaders=[...scanFormats.map(format=>(image,corners)=>scanPacket(image,corners,format)),legacyPacket];
 function readBlock(image) {
+    let best;
     if (lastBoard && lastBoard.width===image.width && lastBoard.height===image.height) {
         const p=lastBoard.reader(image,lastBoard.corners);
-        if (p) return p;
+        if (p && (p.payload || p.rows.size===Math.ceil(p.size/p.rowBytes))) return p;
+        best=p;
     }
     const candidates=borderCandidates(image);
     for (const {corners} of candidates) {
-        for (let rotation=0; rotation<4; rotation++) {
-            const ordered=corners.slice(rotation).concat(corners.slice(0,rotation));
-            for (const reader of [scanPacket,legacyPacket]) {
+        for (const winding of [corners,[...corners].reverse()]) for (let rotation=0; rotation<4; rotation++) {
+            const ordered=winding.slice(rotation).concat(winding.slice(0,rotation));
+            for (const reader of packetReaders) {
                 const packet=reader(image,ordered);
                 if (packet) {
-                    lastBoard={width:image.width,height:image.height,corners:ordered,reader};
-                    return packet;
+                    if (!best || packet.payload || packet.rows.size>=best.rows.size) {
+                        lastBoard={width:image.width,height:image.height,corners:ordered,reader};
+                        return packet;
+                    }
                 }
             }
         }
     }
-    throw new Error("Looking for a complete frame…");
+    if(best)return best;
+    throw new Error("Keep the full pink border in view and move closer.");
 }
 
 
@@ -764,8 +914,8 @@ function readTrack(session,track,fallback) {
         session.worker.onerror=usePreview;
         if (typeof MediaStreamTrackProcessor!=="undefined") {
             const frames=new MediaStreamTrackProcessor({track:session.readerTrack,maxBufferSize:1}).readable;
-            session.worker.postMessage({frames},[frames]);
-        } else session.worker.postMessage({track:session.readerTrack},[session.readerTrack]);
+            session.worker.postMessage({frames,camera:session.camera},[frames]);
+        } else session.worker.postMessage({track:session.readerTrack,camera:session.camera},[session.readerTrack]);
         session.readerTimer=setTimeout(usePreview,2000);
     } catch {
         releaseFrameReader(session);
@@ -780,7 +930,7 @@ async function startCapture(camera) {
         status.textContent = "Live capture is unavailable in this browser.";
         return;
     }
-    const session = {};
+    const session = {camera};
     capture = session;
     element("reset").hidden = !scan;
     element("screen").disabled = true;
@@ -788,12 +938,20 @@ async function startCapture(camera) {
     status.textContent = camera ? "Starting the camera…" : "Choose the game window in the browser’s sharing dialog.";
     try {
         const stream = camera
-            ? await devices.getUserMedia({video: {facingMode: {ideal: "environment"}}, audio: false})
+            ? await devices.getUserMedia({video: {facingMode: {ideal: "environment"},
+                width:{ideal:2560},height:{ideal:1440},frameRate:{ideal:24}},audio:false})
             : await devices.getDisplayMedia({video: {displaySurface: "window", frameRate: {ideal: 15}},
                 audio: false, systemAudio: "exclude", selfBrowserSurface: "exclude"});
         if (capture !== session) { stream.getTracks().forEach(track => track.stop()); return; }
         session.stream = stream;
         const track=stream.getVideoTracks()[0];
+        if (camera) {
+            try {
+                if (track.getCapabilities?.().focusMode?.includes("continuous"))
+                    await track.applyConstraints({advanced:[{focusMode:"continuous"}]});
+            } catch {}
+            if (capture !== session) return;
+        }
         if ("contentHint" in track) track.contentHint = "detail";
         element("stop").hidden = false;
         const preview = element("preview");
@@ -806,10 +964,10 @@ async function startCapture(camera) {
         }, {once: true});
         const canvas = document.createElement("canvas");
         const context = canvas.getContext("2d", {willReadFrequently: true});
-        status.textContent = "Looking for the pink border…";
+        status.textContent = camera ? "Fill the camera view with the board. Keep all four pink corners visible." : "Looking for the pink border…";
         let grabber;
         function scanPixels(source,width,height) {
-            const scale=Math.min(1,2048/Math.max(width,height));
+            const scale=Math.min(1,(camera?2560:2048)/Math.max(width,height));
             const w=Math.round(width*scale),h=Math.round(height*scale);
             if (canvas.width!==w || canvas.height!==h) { canvas.width=w; canvas.height=h; }
             context.drawImage(source,0,0,w,h);
@@ -832,7 +990,7 @@ async function startCapture(camera) {
             session.timer=setTimeout(scanFrame,75);
         }
         readTrack(session,track,() => {
-            if (typeof ImageCapture!=="undefined") { try { grabber=new ImageCapture(track); } catch {} }
+            if (!camera && typeof ImageCapture!=="undefined") { try { grabber=new ImageCapture(track); } catch {} }
             void scanFrame();
         });
     } catch (error) {
